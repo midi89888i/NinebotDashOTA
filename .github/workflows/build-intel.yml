@@ -24,8 +24,10 @@ jobs:
         run: |
           cd src
           git apply -p1 --verbose ../patches/ota-flash.patch
+          sed -i '' 's/allowedContentTypes: \[.data\]/allowedContentTypes: [.item]/g' NinebotDashX/SettingsView.swift
           git diff --stat
           grep -n "sendFileFrame" NinebotDashX/NinebotVehicleConnection.swift | head -3
+          grep -n "allowedContentTypes" NinebotDashX/SettingsView.swift
 
       - name: Select Xcode
         run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
@@ -64,7 +66,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete ota-ipa --yes --cleanup-tag || true
-          gh release create ota-ipa NinebotDashX-OTA-unsigned.ipa \
+          gh release delete ipa-v2 --yes --cleanup-tag || true
+          gh release create ipa-v2 NinebotDashX-OTA-unsigned.ipa \
             --title "NinebotDashX + 固件刷写" \
             --notes "内置 025F 固件 BLE 直推：0x76 文件信息 / 0x77 数据块 / 0x78 整包 CRC / 0x8b 应用"
