@@ -32,7 +32,7 @@
          guard frame.dst == 0x3e, !disconnecting else { return }
 +        if frame.src == 0x23, [0x01, 0x76, 0x77, 0x78, 0x8b].contains(frame.command) {
 +            fileAckLock.lock()
-+            fileAcks[UInt16(frame.command) << 8 | UInt16(frame.index)] = frame.payload
++            fileAcks[UInt16(frame.command) << 8 | UInt16(frame.index)] = Data([frame.index]) + frame.payload
 +            fileAckLock.broadcast()
 +            fileAckLock.unlock()
 +            return
@@ -42,7 +42,7 @@
                  handleDashboardExit()
 --- a/NinebotDashX/VehicleNavigationPolicy.swift
 +++ b/NinebotDashX/VehicleNavigationPolicy.swift
-@@ -16,6 +16,14 @@
+@@ -16,6 +16,22 @@
              return authenticated && wantsNavigation && frame.payload == Data([1])
          case (0x23, 0x71, 0xff):
              return authenticated && !wantsNavigation && frame.payload.isEmpty
@@ -54,6 +54,14 @@
 +            return authenticated && frame.payload == Data([0x73, 0x33, 0x1b, 0xfb])
 +        case (0x23, 0x8b, 1):
 +            return authenticated && frame.payload.count == 6
++        case (0x23, 0x07, 0):
++            return authenticated && frame.payload.count == 20
++        case (0x23, 0x08, _):
++            return authenticated && (1...128).contains(frame.payload.count)
++        case (0x23, 0x09, 0):
++            return authenticated && frame.payload.count == 4
++        case (0x23, 0x0a, 0):
++            return authenticated && frame.payload.isEmpty
          default:
              return false
          }
@@ -95,38 +103,48 @@
          }
      }
  
-@@ -83,3 +95,268 @@
+@@ -83,3 +95,349 @@
      }
      func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
  }
 +
-+// MARK: - 仪表固件刷写（0x76 → 0x77 × N → 0x78 → 0x8b）
++// MARK: - 仪表固件刷写（两种通道，与 EVWD1337/NinebotDebug 的 TFT IAP 完全对齐）
 +
-+final class NinebotOTAUploader: @unchecked Sendable {
++/// 通道 A `package`：九号 OTA 包（D2X5 ZIP 容器，025F.bin 就是这种）
++///   0x76 文件信息 → 0x77 × N → 0x78 整包 CRC → 0x8B 应用
++/// 通道 B `iap`：显示板原始镜像（RAW4 容器，NinebotDebug 用的就是这条）
++///   0x07 IAP BEGIN(size+md5) → 0x08 × 128B → 0x09 CRC → 0x0A RESET
++/// 两条通道共用同一帧：5A A5 LEN | 3E | 23 | CMD | IDX | PAYLOAD，Encryption2 加密。
++/// 应答的 index 字节即状态位（0 成功、5 请求重传）。
++final class NinebotFirmwareUploader: @unchecked Sendable {
++    enum Mode: String, CaseIterable, Identifiable {
++        case package, iap
++        var id: String { rawValue }
++        var title: String {
++            switch self {
++            case .package: "OTA 包（025F.bin）"
++            case .iap: "IAP 镜像（RAW4）"
++            }
++        }
++    }
++
 +    struct Options {
++        var mode: Mode = .package
 +        var resourceType: UInt8 = 0x03
 +        var resourceID: UInt32 = 0x0000_025F
 +        var version: UInt16 = 0x050F
 +        var chunkSize = 128
-+        var blockTimeout: TimeInterval = 4
-+
-+        /// 从 025F.bin 的 D2X5 头读取版本（0x14…0x15）。
-+        static func from(header: Data) -> Options? {
-+            let bytes = [UInt8](header.prefix(0x18))
-+            guard bytes.count >= 0x18, Array(bytes[0...3]) == [0x44, 0x32, 0x58, 0x35] else { return nil }
-+            var options = Options()
-+            options.version = UInt16(bytes[0x14]) << 8 | UInt16(bytes[0x15])
-+            return options
-+        }
++        var blockTimeout: TimeInterval = 5
++        var packetInterval: TimeInterval = 0.01
 +    }
 +
-+    enum OTAError: LocalizedError {
-+        case short, timeout(UInt8, UInt8), rejected(String)
++    enum Failure: LocalizedError {
++        case short, timeout(String, UInt8), rejected(String, UInt8)
 +        var errorDescription: String? {
 +            switch self {
-+            case .short: return "文件小于容器头，选错了文件"
-+            case let .timeout(cmd, idx): return "等待回包超时 cmd=0x\(String(format: "%02X", cmd)) index=0x\(String(format: "%02X", idx))"
-+            case let .rejected(text): return "仪表拒绝：\(text)"
++            case .short: return "文件太小，不像固件"
++            case let .timeout(stage, index): return "\(stage) 等回包超时 index=0x\(String(format: "%02X", index))"
++            case let .rejected(stage, status): return "\(stage) 被仪表拒绝 status=\(status)"
 +            }
 +        }
 +    }
@@ -135,13 +153,13 @@
 +    var onProgress: ((Double, Int, Int) -> Void)?
 +
 +    private let send: (UInt8, UInt8, Data) throws -> Void
-+    private let waitAck: (UInt8, UInt8, TimeInterval) -> Data?
-+    private let queue = DispatchQueue(label: "NinebotOTA", qos: .userInitiated)
++    private let reply: (UInt8, UInt8, TimeInterval) -> Data?
++    private let queue = DispatchQueue(label: "NinebotFW", qos: .userInitiated)
 +
 +    init(send: @escaping (UInt8, UInt8, Data) throws -> Void,
-+         waitAck: @escaping (UInt8, UInt8, TimeInterval) -> Data?) {
++         reply: @escaping (UInt8, UInt8, TimeInterval) -> Data?) {
 +        self.send = send
-+        self.waitAck = waitAck
++        self.reply = reply
 +    }
 +
 +    static func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
@@ -149,52 +167,130 @@
 +    func flash(_ firmware: Data, options: Options, done: @escaping (String) -> Void) {
 +        queue.async { [self] in
 +            do {
-+                try run(firmware, options)
-+                done("完成：仪表正在应用新固件")
++                switch options.mode {
++                case .package: try runPackage(firmware, options)
++                case .iap: try runIAP(firmware, options)
++                }
++                done("完成：仪表正在校验并应用新固件")
 +            } catch {
 +                done("失败：\(error.localizedDescription)")
 +            }
 +        }
 +    }
 +
-+    private func run(_ firmware: Data, _ options: Options) throws {
-+        guard firmware.count > 0x80 else { throw OTAError.short }
-+        log("固件 \(firmware.count) 字节 md5=\(NinebotOTAUploader.hex(Data(Insecure.MD5.hash(data: firmware)))) resType=0x\(String(format: "%02X", options.resourceType))")
-+
++    // MARK: 通道 A —— OTA 包
++    private func runPackage(_ firmware: Data, _ options: Options) throws {
 +        var info = Data()
 +        info.nbLE32(UInt32(firmware.count))
 +        info.append(options.resourceType)
 +        info.nbLE32(options.resourceID)
 +        info.nbLE16(options.version)
 +        info.append(Data(Insecure.MD5.hash(data: firmware)))
++        log("OTA 包 \(firmware.count) B md5=\(Self.hex(Data(Insecure.MD5.hash(data: firmware)))) resType=0x\(String(format: "%02X", options.resourceType))")
 +        try send(0x76, 1, info)
-+        guard let infoAck = waitAck(0x76, 1, 6) else { throw OTAError.timeout(0x76, 1) }
-+        log("fileInfo 回包 " + NinebotOTAUploader.hex(infoAck))
++        guard let ack = reply(0x76, 1, 6) else { throw Failure.timeout("0x76", 1) }
++        log("0x76 应答 " + Self.hex(ack))
++        guard ack.first == 0 else { throw Failure.rejected("0x76", ack.first ?? 0xFF) }
 +
 +        let total = (firmware.count + options.chunkSize - 1) / options.chunkSize
-+        log("开始写入 \(total) 块")
 +        for index in 0..<total {
 +            let offset = index * options.chunkSize
 +            let block = firmware.subdata(in: offset..<min(offset + options.chunkSize, firmware.count))
 +            try send(0x77, UInt8(index & 0xFF), block)
-+            guard waitAck(0x77, UInt8(index & 0xFF), options.blockTimeout) != nil else {
-+                throw OTAError.timeout(0x77, UInt8(index & 0xFF))
++            guard let ack = reply(0x77, UInt8(index & 0xFF), options.blockTimeout) else {
++                throw Failure.timeout("0x77", UInt8(index & 0xFF))
 +            }
++            guard ack.first == 0 else { throw Failure.rejected("0x77", ack.first ?? 0xFF) }
 +            if index % 64 == 0 || index == total - 1 {
 +                onProgress?(Double(index + 1) / Double(total), index + 1, total)
 +            }
 +        }
-+
 +        try send(0x78, 0, Data([0x73, 0x33, 0x1b, 0xfb]))
-+        guard waitAck(0x78, 0, 6) != nil else { throw OTAError.timeout(0x78, 0) }
++        guard reply(0x78, 0, 6) != nil else { throw Failure.timeout("0x78", 0) }
 +        log("整包 CRC 已确认")
-+
 +        var set = Data()
 +        set.nbLE32(options.resourceID)
 +        set.nbLE16(options.version)
 +        try send(0x8b, 1, set)
-+        guard waitAck(0x8b, 1, 8) != nil else { throw OTAError.timeout(0x8b, 1) }
++        guard reply(0x8b, 1, 8) != nil else { throw Failure.timeout("0x8b", 1) }
 +        log("应用指令已下发")
++    }
++
++    // MARK: 通道 B —— TFT IAP（照抄 NinebotDebug 的时序）
++    private func runIAP(_ firmware: Data, _ options: Options) throws {
++        guard firmware.count > 0x100 else { throw Failure.short }
++        var begin = Data()
++        begin.nbLE32(UInt32(firmware.count))
++        begin.append(Data(Insecure.MD5.hash(data: firmware)))
++        log("IAP 镜像 \(firmware.count) B md5=\(Self.hex(Data(Insecure.MD5.hash(data: firmware))))")
++        try send(0x07, 0, begin)
++        guard let beginReply = reply(0x07, 0, 6) else { throw Failure.timeout("IAP BEGIN", 0) }
++        guard beginReply.first == 0 else { throw Failure.rejected("IAP BEGIN", beginReply.first ?? 0xFF) }
++
++        let data = beginReply.dropFirst()
++        let newProtocol = data.count >= 3
++        var responsePacketCount = 0
++        if newProtocol {
++            let d = Array(data)
++            responsePacketCount = Int(d[1]) | Int(d[2]) << 8
++        }
++        var resumeIndex = 0
++        if newProtocol, data.count >= 7, (Array(data)[6] & 0x80) == 0 {
++            let d = Array(data)
++            resumeIndex = Int(d[3]) | Int(d[4]) << 8 | Int(d[5]) << 16 | Int(d[6]) << 24
++        }
++        log("IAP BEGIN 通过：每 \(responsePacketCount) 包回一次，断点 \(resumeIndex)")
++
++        let total = (firmware.count + options.chunkSize - 1) / options.chunkSize
++        var index = resumeIndex > 0 ? resumeIndex + 1 : 0
++        var retries = 0
++        while index < total {
++            let offset = index * options.chunkSize
++            let block = firmware.subdata(in: offset..<min(offset + options.chunkSize, firmware.count))
++            let waitEvery = !newProtocol || responsePacketCount == 0
++                || (index + 1) % responsePacketCount == 0 || index == total - 1
++            let indexField = UInt8(newProtocol ? (responsePacketCount > 0 ? index % responsePacketCount : 0) : index & 0xFF)
++            if waitEvery {
++                try send(0x08, indexField, block)
++                guard let ack = reply(0x08, indexField, options.blockTimeout) else {
++                    throw Failure.timeout("IAP WRITE", indexField)
++                }
++                let status = ack.first ?? 0xFF
++                if status == 5, retries < 3 {
++                    retries += 1
++                    let acked = Self.readLEInt(ack.dropFirst())
++                    index = (acked >= 0 && acked < total) ? acked + 1 : index + 1
++                    log("仪表要求重传，第 \(retries)/3 次，从包 \(index) 继续")
++                    continue
++                }
++                guard status == 0 else { throw Failure.rejected("IAP WRITE", status) }
++                retries = 0
++            } else {
++                try send(0x08, indexField, block)
++                Thread.sleep(forTimeInterval: options.packetInterval)
++            }
++            index += 1
++            onProgress?(Double(index) / Double(total), index, total)
++        }
++
++        var sum: UInt32 = 0
++        for byte in firmware { sum = (sum &+ UInt32(byte)) }
++        let crc = ~sum
++        var crcData = Data()
++        crcData.nbLE32(crc)
++        log("分包完成，IAP CRC 0x\(String(format: "%08X", crc))")
++        try send(0x09, 0, crcData)
++        guard let crcReply = reply(0x09, 0, 6) else { throw Failure.timeout("IAP CRC", 0) }
++        guard crcReply.first == 0 else { throw Failure.rejected("IAP CRC", crcReply.first ?? 0xFF) }
++        log("IAP CRC 通过，发 RESET")
++        try send(0x0A, 0, Data())
++        log("RESET 已发出，仪表重启中")
++    }
++
++    private static func readLEInt(_ data: Data) -> Int {
++        let b = [UInt8](data.prefix(4))
++        guard b.count == 4 else { return -1 }
++        return Int(b[0]) | Int(b[1]) << 8 | Int(b[2]) << 16 | Int(b[3]) << 24
 +    }
 +
 +    private func log(_ line: String) { onLog?(line) }
@@ -202,14 +298,11 @@
 +
 +private extension Data {
 +    mutating func nbLE16(_ value: UInt16) {
-+        append(UInt8(truncatingIfNeeded: value))
-+        append(UInt8(truncatingIfNeeded: value >> 8))
++        append(UInt8(truncatingIfNeeded: value)); append(UInt8(truncatingIfNeeded: value >> 8))
 +    }
 +    mutating func nbLE32(_ value: UInt32) {
-+        append(UInt8(truncatingIfNeeded: value))
-+        append(UInt8(truncatingIfNeeded: value >> 8))
-+        append(UInt8(truncatingIfNeeded: value >> 16))
-+        append(UInt8(truncatingIfNeeded: value >> 24))
++        append(UInt8(truncatingIfNeeded: value)); append(UInt8(truncatingIfNeeded: value >> 8))
++        append(UInt8(truncatingIfNeeded: value >> 16)); append(UInt8(truncatingIfNeeded: value >> 24))
 +    }
 +}
 +
@@ -219,6 +312,7 @@
 +    @State private var picking = false
 +    @State private var firmware: Data?
 +    @State private var name = ""
++    @State private var mode: NinebotFirmwareUploader.Mode = .package
 +    @State private var progress = 0.0
 +    @State private var status = "待开始"
 +    @State private var log = ""
@@ -228,43 +322,26 @@
 +    @State private var resVer = "050F"
 +    @State private var documents: [URL] = []
 +
-+    /// 只看本 App 的 Documents：带上 UIFileSharingEnabled 后，这里就是「文件」App 里的 NinebotDashX 文件夹。
-+    private func refreshDocuments() {
-+        let root = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-+        let list = (try? FileManager.default.contentsOfDirectory(at: root,
-+            includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])) ?? []
-+        documents = list.filter { !$0.hasDirectoryPath }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-+    }
-+
-+    private func sizeText(_ url: URL) -> String {
-+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-+        return "\(size) 字节"
-+    }
-+
-+    private func load(_ url: URL) {
-+        guard let data = try? Data(contentsOf: url) else {
-+            log += "读不了 \(url.lastPathComponent)\n"
-+            return
-+        }
-+        firmware = data
-+        name = url.lastPathComponent
-+        if let options = NinebotOTAUploader.Options.from(header: data) {
-+            resVer = String(format: "%04X", options.version)
-+        }
-+    }
-+
 +    var body: some View {
 +        NavigationStack {
 +            Form {
 +                Section {
++                    Picker("通道", selection: $mode) {
++                        ForEach(NinebotFirmwareUploader.Mode.allCases) { Text($0.title).tag($0) }
++                    }
++                    Text(mode == .package
++                         ? "025F.bin 这类 D2X5 整包，走 0x76/0x77/0x78/0x8b。"
++                         : "RAW4 原始镜像，走 0x07/0x08/0x09/0x0A，与 NinebotDebug 一致。")
++                        .font(.caption).foregroundStyle(.secondary)
++                } header: { Text("写入通道") }
++
++                Section {
 +                    if documents.isEmpty {
-+                        Text("本 App 的文件夹里还没有文件。把 025F.bin 用「文件」App 拷到『我的 iPhone → NinebotDashX』里，再回到这里点刷新。")
++                        Text("把固件用「文件」App 拷到『我的 iPhone → NinebotDashX』，然后点刷新列表。")
 +                            .font(.caption)
 +                    }
 +                    ForEach(documents, id: \.self) { url in
-+                        Button {
-+                            load(url)
-+                        } label: {
++                        Button { load(url) } label: {
 +                            HStack {
 +                                VStack(alignment: .leading, spacing: 2) {
 +                                    Text(url.lastPathComponent)
@@ -281,33 +358,35 @@
 +                    Text("固件文件")
 +                } footer: {
 +                    if let firmware {
-+                        Text("\(name) · \(firmware.count) 字节 · md5 \(NinebotOTAUploader.hex(Data(Insecure.MD5.hash(data: firmware))))")
++                        Text("\(name) · \(firmware.count) 字节 · md5 \(NinebotFirmwareUploader.hex(Data(Insecure.MD5.hash(data: firmware))))")
 +                            .font(.caption2.monospaced())
 +                    }
 +                }
-+                Section("文件头参数") {
-+                    LabeledContent("资源类型") { TextField("03", text: $resType).multilineTextAlignment(.trailing) }
-+                    LabeledContent("资源 ID") { TextField("0000025F", text: $resID).multilineTextAlignment(.trailing) }
-+                    LabeledContent("版本") { TextField("050F", text: $resVer).multilineTextAlignment(.trailing) }
++
++                if mode == .package {
++                    Section("OTA 包参数") {
++                        LabeledContent("资源类型") { TextField("03", text: $resType).multilineTextAlignment(.trailing) }
++                        LabeledContent("资源 ID") { TextField("0000025F", text: $resID).multilineTextAlignment(.trailing) }
++                        LabeledContent("版本") { TextField("050F", text: $resVer).multilineTextAlignment(.trailing) }
++                    }
 +                }
++
 +                Section("进度") {
 +                    ProgressView(value: progress) { Text(status) }
 +                    Button(running ? "刷写中…" : "开始刷写") { start() }
 +                        .disabled(running || firmware == nil)
 +                }
++
 +                Section("日志") {
 +                    ScrollView {
-+                        Text(log)
-+                            .font(.system(.caption2, design: .monospaced))
++                        Text(log).font(.system(.caption2, design: .monospaced))
 +                            .frame(maxWidth: .infinity, alignment: .leading)
 +                    }
 +                    .frame(height: 200)
 +                }
 +            }
 +            .navigationTitle("仪表固件刷写")
-+            .toolbar {
-+                ToolbarItem(placement: .navigationBarTrailing) { Button("关闭") { dismiss() } }
-+            }
++            .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("关闭") { dismiss() } } }
 +            .onAppear { refreshDocuments() }
 +            .fileImporter(isPresented: $picking, allowedContentTypes: [.data, .item, .content]) { result in
 +                guard case let .success(url) = result else { return }
@@ -320,18 +399,40 @@
 +        }
 +    }
 +
++    private func refreshDocuments() {
++        let root = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
++        let list = (try? FileManager.default.contentsOfDirectory(at: root,
++            includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])) ?? []
++        documents = list.filter { !$0.hasDirectoryPath }.sorted { $0.lastPathComponent < $1.lastPathComponent }
++    }
++
++    private func sizeText(_ url: URL) -> String {
++        "\((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) 字节"
++    }
++
++    private func load(_ url: URL) {
++        guard let data = try? Data(contentsOf: url) else { log += "读不了 \(url.lastPathComponent)\n"; return }
++        firmware = data
++        name = url.lastPathComponent
++        if data.count >= 0x18, [UInt8](data.prefix(4)) == [0x44, 0x32, 0x58, 0x35] {
++            let bytes = [UInt8](data)
++            resVer = String(format: "%04X", UInt16(bytes[0x14]) << 8 | UInt16(bytes[0x15]))
++            mode = .package
++        } else {
++            mode = .iap
++        }
++    }
++
 +    private func start() {
 +        guard let firmware else { return }
-+        running = true
-+        progress = 0
-+        log = ""
-+        status = "准备中"
-+        var options = NinebotOTAUploader.Options()
++        running = true; progress = 0; log = ""; status = "准备中"
++        var options = NinebotFirmwareUploader.Options()
++        options.mode = mode
 +        options.resourceType = UInt8(resType, radix: 16) ?? options.resourceType
 +        options.resourceID = UInt32(resID, radix: 16) ?? options.resourceID
 +        options.version = UInt16(resVer, radix: 16) ?? options.version
 +        let link = connection
-+        let uploader = NinebotOTAUploader(
++        let uploader = NinebotFirmwareUploader(
 +            send: { command, index, payload in
 +                var failure: Error?
 +                DispatchQueue.main.sync {
@@ -340,27 +441,15 @@
 +                }
 +                if let failure { throw failure }
 +            },
-+            waitAck: { command, index, timeout in
++            reply: { command, index, timeout in
 +                link.consumeFileAck(command: command, index: index, timeout: timeout)
 +            })
-+        uploader.onLog = { line in
-+            DispatchQueue.main.async {
-+                log += line + "\n"
-+                status = line
-+            }
-+        }
-+        uploader.onProgress = { value, written, total in
-+            DispatchQueue.main.async {
-+                progress = value
-+                status = "\(written)/\(total) 块"
-+            }
++        uploader.onLog = { line in DispatchQueue.main.async { log += line + "\n"; status = line } }
++        uploader.onProgress = { value, done, total in
++            DispatchQueue.main.async { progress = value; status = "\(done)/\(total) 块" }
 +        }
 +        uploader.flash(firmware, options: options) { result in
-+            DispatchQueue.main.async {
-+                running = false
-+                log += result + "\n"
-+                status = result
-+            }
++            DispatchQueue.main.async { running = false; log += result + "\n"; status = result }
 +        }
 +    }
 +}
