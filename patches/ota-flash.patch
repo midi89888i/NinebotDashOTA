@@ -95,7 +95,7 @@
          }
      }
  
-@@ -83,3 +95,222 @@
+@@ -83,3 +95,268 @@
      }
      func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
  }
@@ -226,16 +226,63 @@
 +    @State private var resType = "03"
 +    @State private var resID = "0000025F"
 +    @State private var resVer = "050F"
++    @State private var documents: [URL] = []
++
++    /// 只看本 App 的 Documents：带上 UIFileSharingEnabled 后，这里就是「文件」App 里的 NinebotDashX 文件夹。
++    private func refreshDocuments() {
++        let root = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
++        let list = (try? FileManager.default.contentsOfDirectory(at: root,
++            includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])) ?? []
++        documents = list.filter { !$0.hasDirectoryPath }.sorted { $0.lastPathComponent < $1.lastPathComponent }
++    }
++
++    private func sizeText(_ url: URL) -> String {
++        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
++        return "\(size) 字节"
++    }
++
++    private func load(_ url: URL) {
++        guard let data = try? Data(contentsOf: url) else {
++            log += "读不了 \(url.lastPathComponent)\n"
++            return
++        }
++        firmware = data
++        name = url.lastPathComponent
++        if let options = NinebotOTAUploader.Options.from(header: data) {
++            resVer = String(format: "%04X", options.version)
++        }
++    }
 +
 +    var body: some View {
 +        NavigationStack {
 +            Form {
-+                Section("固件文件") {
-+                    Button("选择 025F.bin…") { picking = true }
++                Section {
++                    if documents.isEmpty {
++                        Text("本 App 的文件夹里还没有文件。把 025F.bin 用「文件」App 拷到『我的 iPhone → NinebotDashX』里，再回到这里点刷新。")
++                            .font(.caption)
++                    }
++                    ForEach(documents, id: \.self) { url in
++                        Button {
++                            load(url)
++                        } label: {
++                            HStack {
++                                VStack(alignment: .leading, spacing: 2) {
++                                    Text(url.lastPathComponent)
++                                    Text(sizeText(url)).font(.caption).foregroundStyle(.secondary)
++                                }
++                                Spacer()
++                                if name == url.lastPathComponent { Image(systemName: "checkmark") }
++                            }
++                        }
++                    }
++                    Button("刷新列表") { refreshDocuments() }
++                    Button("从其他位置选择…") { picking = true }
++                } header: {
++                    Text("固件文件")
++                } footer: {
 +                    if let firmware {
-+                        Text("\(name) · \(firmware.count) 字节")
-+                        Text("md5 " + NinebotOTAUploader.hex(Data(Insecure.MD5.hash(data: firmware))))
-+                            .font(.caption.monospaced())
++                        Text("\(name) · \(firmware.count) 字节 · md5 \(NinebotOTAUploader.hex(Data(Insecure.MD5.hash(data: firmware))))")
++                            .font(.caption2.monospaced())
 +                    }
 +                }
 +                Section("文件头参数") {
@@ -261,15 +308,14 @@
 +            .toolbar {
 +                ToolbarItem(placement: .navigationBarTrailing) { Button("关闭") { dismiss() } }
 +            }
-+            .fileImporter(isPresented: $picking, allowedContentTypes: [.item]) { result in
++            .onAppear { refreshDocuments() }
++            .fileImporter(isPresented: $picking, allowedContentTypes: [.data, .item, .content]) { result in
 +                guard case let .success(url) = result else { return }
 +                let scoped = url.startAccessingSecurityScopedResource()
-+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-+                firmware = try? Data(contentsOf: url)
-+                name = url.lastPathComponent
-+                if let firmware, let options = NinebotOTAUploader.Options.from(header: firmware) {
-+                    resVer = String(format: "%04X", options.version)
-+                }
++                let copy = FileManager.default.temporaryDirectory.appendingPathComponent(url.lastPathComponent)
++                if let data = try? Data(contentsOf: url) { try? data.write(to: copy) }
++                if scoped { url.stopAccessingSecurityScopedResource() }
++                load(copy)
 +            }
 +        }
 +    }
@@ -335,3 +381,31 @@
          return record
      }
  
+--- a/NinebotDashX/Info.plist
++++ b/NinebotDashX/Info.plist
+@@ -62,5 +62,25 @@
+ 		<string>UIInterfaceOrientationLandscapeLeft</string>
+ 		<string>UIInterfaceOrientationLandscapeRight</string>
+ 	</array>
++	<key>UIFileSharingEnabled</key>
++	<true/>
++	<key>LSSupportsOpeningDocumentsInPlace</key>
++	<true/>
++	<key>CFBundleDocumentTypes</key>
++	<array>
++		<dict>
++			<key>CFBundleTypeName</key>
++			<string>Ninebot firmware</string>
++			<key>CFBundleTypeRole</key>
++			<string>Editor</string>
++			<key>LSHandlerRank</key>
++			<string>Owner</string>
++			<key>LSItemContentTypes</key>
++			<array>
++				<string>public.data</string>
++				<string>public.item</string>
++			</array>
++		</dict>
++	</array>
+ </dict>
+ </plist>
