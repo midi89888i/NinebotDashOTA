@@ -167,7 +167,7 @@
          }
      }
  
-@@ -83,3 +95,387 @@
+@@ -83,3 +95,419 @@
      }
      func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
  }
@@ -256,17 +256,49 @@
 +        log("0x76 应答 " + Self.hex(ack))
 +        guard ack.first == 0 else { throw Failure.rejected("0x76", ack.first ?? 0xFF) }
 +
++        // 0x76 的应答里带着"每 N 包回一次"的节奏：payload[1..2] = responsePacketCount。
++        // 实测这台仪表回的是 32（payload = 01 20 00 ff ff ff ff 00 00 00 00），
++        // 所以 0x77 只在第 N 包和最后一包等回包，其余连发——照固件自己的节拍来。
++        var responsePackCount = 0
++        if ack.count >= 4 { responsePackCount = Int(ack[2]) | (Int(ack[3]) << 8) }
++        var resumeIndex = 0
++        if ack.count >= 8, (ack[7] & 0x80) == 0 {
++            resumeIndex = Int(ack[4]) | (Int(ack[5]) << 8) | (Int(ack[6]) << 16) | (Int(ack[7]) << 24)
++        }
++        log("0x76 通过：每 \(responsePackCount) 包回一次，断点 \(resumeIndex)")
++
 +        let total = (firmware.count + options.chunkSize - 1) / options.chunkSize
-+        for index in 0..<total {
++        var index = (resumeIndex > 0 && resumeIndex < total) ? resumeIndex + 1 : 0
++        var retries = 0
++        while index < total {
 +            let offset = index * options.chunkSize
 +            let block = firmware.subdata(in: offset..<min(offset + options.chunkSize, firmware.count))
-+            try send(0x77, UInt8(index & 0xFF), block)
-+            guard let ack = reply(0x77, UInt8(index & 0xFF), options.blockTimeout) else {
-+                throw Failure.timeout("0x77", UInt8(index & 0xFF))
++            let waitEvery = responsePackCount == 0
++                || (index + 1) % responsePackCount == 0
++                || index == total - 1
++            let indexByte = UInt8(responsePackCount > 0 ? index % responsePackCount : index & 0xFF)
++            if waitEvery {
++                try send(0x77, indexByte, block)
++                guard let ack = reply(0x77, indexByte, options.blockTimeout) else {
++                    throw Failure.timeout("0x77", indexByte)
++                }
++                let status = ack.first ?? 0xFF
++                if status == 5, retries < 3 {
++                    retries += 1
++                    let acked = Self.readLEInt(ack.dropFirst())
++                    index = (acked >= 0 && acked < total) ? acked + 1 : index + 1
++                    log("仪表要求重传，第 \(retries)/3 次，从包 \(index) 继续")
++                    continue
++                }
++                guard status == 0 else { throw Failure.rejected("0x77", status) }
++                retries = 0
++            } else {
++                try send(0x77, indexByte, block)
++                Thread.sleep(forTimeInterval: 0.01)
 +            }
-+            guard ack.first == 0 else { throw Failure.rejected("0x77", ack.first ?? 0xFF) }
-+            if index % 64 == 0 || index == total - 1 {
-+                onProgress?(Double(index + 1) / Double(total), index + 1, total)
++            index += 1
++            if index % 64 == 0 || index == total {
++                onProgress?(Double(index) / Double(total), index, total)
 +            }
 +        }
 +        try send(0x78, 0, Data([0x73, 0x33, 0x1b, 0xfb]))
