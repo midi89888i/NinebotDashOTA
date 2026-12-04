@@ -1,6 +1,6 @@
 --- a/NinebotDashX/NinebotVehicleConnection.swift
 +++ b/NinebotDashX/NinebotVehicleConnection.swift
-@@ -32,6 +32,39 @@
+@@ -32,6 +32,45 @@
      @Published private(set) var staleKeyVehicleName: String?
  
      var onLog: ((String) -> Void)?
@@ -12,11 +12,17 @@
 +    /// BLE 链路是否已连通并完成 Encryption2 认证，供固件刷写页判断能否发帧。
 +    var isLinkReady: Bool { peripheral != nil && writeCharacteristic != nil && authenticated }
 +
-+    /// 刷写前的会话准备：复用投屏会话，未连接就主动连一次并完成认证。
++    /// 刷写前的会话准备：已连接就先停导航（0x71 payload 0），未连接就走纯认证会话。
 +    func prepareFlashLink() {
-+        if isLinkReady { return }
-+        if purpose == .projection, wantsSession, pendingProjection == nil { return }
-+        startProjection()
++        if isLinkReady {
++            if wantsSession {
++                wantsSession = false
++                try? send(command: 0x71, destination: 0x23, index: 0, payload: Data([0]))
++                logBLE("刷写前停导航：TX dst=0x23 cmd=0x71 payload=0")
++            }
++            return
++        }
++        beginFlashSession()
 +    }
 +
 +    /// 固件/皮肤文件传输（0x76 文件信息 / 0x77 数据块 / 0x78 整包 CRC / 0x8b 应用），与 send() 同一帧格式与加密。
@@ -40,7 +46,45 @@
  
      var canBeginPairing: Bool {
          purpose == .pairing && phase == .needsPairing && peripheral?.state == .connected
-@@ -439,6 +472,19 @@
+@@ -68,6 +107,8 @@
+     private var autoPairOnPrecomm = false
+     private var rePairScanTargetID: UUID?
+     private var wantsSession = false
++    /// 刷写专用会话：连上后不发 0x71 导航，直接进 IAP（对齐 NinebotDebug 的纯认证会话）。
++    private var flashOnly = false
+     private var scanRequested = false
+     private var peripherals: [UUID: CBPeripheral] = [:]
+     private var scanDetails: [UUID: DiscoveryEvidence] = [:]
+@@ -195,7 +236,7 @@
+     private func begin(_ purpose: Purpose, vehicle: NinebotVehicle) {
+         self.purpose = purpose
+         attemptVehicle = vehicle
+-        wantsSession = true
++        wantsSession = !flashOnly
+         reconnectCount = 0
+         authenticationAttempts = VehicleAuthenticationAttempts()
+     }
+@@ -292,7 +333,19 @@
+         else { finishDisconnect(message: CWL("已结束车辆配对连接。")) }
+     }
+ 
++    /// 刷写专用：建立已认证会话，但不发 0x71，仪表保持空闲页（NinebotDebug 就是这么连的）。
++    func beginFlashSession() {
++        flashOnly = true
++        wantsSession = false
++        if isLinkReady { return }
++        guard let vehicle = garage.selected, pendingProjection == nil else { return }
++        pendingProjection = vehicle
++        cancelPairing()
++        startPendingProjection()
++    }
++
+     func startProjection() {
++        flashOnly = false
+         guard let vehicle = garage.selected, pendingProjection == nil else { return }
+         if purpose == .projection && wantsSession { return }
+         pendingProjection = vehicle
+@@ -439,6 +492,19 @@
              : ""
          logBLE("RX src=0x\(String(format: "%02X", Int(frame.src))) dst=0x\(String(format: "%02X", Int(frame.dst))) cmd=0x\(String(format: "%02X", Int(frame.command))) idx=0x\(String(format: "%02X", Int(frame.index))) len=\(frame.payload.count)\(dataDetail) phase=\(phase.rawValue)")
          guard frame.dst == 0x3e, !disconnecting else { return }
