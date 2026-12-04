@@ -1,11 +1,21 @@
 --- a/NinebotDashX/NinebotVehicleConnection.swift
 +++ b/NinebotDashX/NinebotVehicleConnection.swift
-@@ -32,6 +32,25 @@
+@@ -32,6 +32,35 @@
      @Published private(set) var staleKeyVehicleName: String?
  
      var onLog: ((String) -> Void)?
 +    private let fileAckLock = NSCondition()
 +    private var fileAcks: [UInt16: Data] = [:]
++
++    /// BLE 链路是否已连通并完成 Encryption2 认证，供固件刷写页判断能否发帧。
++    var isLinkReady: Bool { peripheral != nil && writeCharacteristic != nil && authenticated }
++
++    /// 刷写前的会话准备：复用投屏会话，未连接就主动连一次并完成认证。
++    func prepareFlashLink() {
++        if isLinkReady { return }
++        if purpose == .projection, wantsSession, pendingProjection == nil { return }
++        startProjection()
++    }
 +
 +    /// 固件/皮肤文件传输（0x76 文件信息 / 0x77 数据块 / 0x78 整包 CRC / 0x8b 应用），与 send() 同一帧格式与加密。
 +    func sendFileFrame(command: UInt8, index: UInt8, payload: Data) throws {
@@ -26,7 +36,7 @@
  
      var canBeginPairing: Bool {
          purpose == .pairing && phase == .needsPairing && peripheral?.state == .connected
-@@ -439,6 +458,13 @@
+@@ -439,6 +468,13 @@
              : ""
          logBLE("RX src=0x\(String(format: "%02X", Int(frame.src))) dst=0x\(String(format: "%02X", Int(frame.dst))) cmd=0x\(String(format: "%02X", Int(frame.command))) idx=0x\(String(format: "%02X", Int(frame.index))) len=\(frame.payload.count)\(dataDetail) phase=\(phase.rawValue)")
          guard frame.dst == 0x3e, !disconnecting else { return }
@@ -103,7 +113,7 @@
          }
      }
  
-@@ -83,3 +95,349 @@
+@@ -83,3 +95,381 @@
      }
      func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
  }
@@ -425,7 +435,39 @@
 +
 +    private func start() {
 +        guard let firmware else { return }
-+        running = true; progress = 0; log = ""; status = "准备中"
++        running = true; progress = 0; log = ""; status = "正在建立车辆会话…"
++        connection.prepareFlashLink()
++        waitForLink(timeout: 20) { ready in
++            DispatchQueue.main.async {
++                guard ready else {
++                    running = false
++                    status = "车辆会话未就绪"
++                    log += "车辆会话未就绪：先在主界面点一次「启动投屏」，或在车辆配对页完成配对并等「车机已就绪」，然后回来点开始。\n"
++                    return
++                }
++                log += "车辆会话已就绪（BLE 已认证）\n"
++                flash(firmware)
++            }
++        }
++    }
++
++    /// 等 BLE 会话连通并认证；期间轮询连接状态。
++    private func waitForLink(timeout: TimeInterval, done: @escaping (Bool) -> Void) {
++        let link = connection
++        DispatchQueue.global(qos: .userInitiated).async {
++            let deadline = Date().addingTimeInterval(timeout)
++            while Date() < deadline {
++                var ready = false
++                DispatchQueue.main.sync { ready = link.isLinkReady }
++                if ready { done(true); return }
++                Thread.sleep(forTimeInterval: 0.25)
++            }
++            done(false)
++        }
++    }
++
++    private func flash(_ firmware: Data) {
++        status = "准备中"
 +        var options = NinebotFirmwareUploader.Options()
 +        options.mode = mode
 +        options.resourceType = UInt8(resType, radix: 16) ?? options.resourceType
