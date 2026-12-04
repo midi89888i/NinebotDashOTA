@@ -1393,7 +1393,7 @@ $("#file-fw").addEventListener("change", async ev => {
     const buf = await file.arrayBuffer();
     customFile = { name: file.name, bytes: new Uint8Array(buf) };
     const size = customFile.bytes.length;
-    const kind = size === 1791280 ? "TFT 板 0x23" : (size === 385024 ? "DIS 板 0x01" : "未知（将按 DIS 处理）");
+    const kind = (size === 1791280 || size === 2425728 || size === 4461576) ? "TFT 板 0x23" : (size === 385024 ? "DIS 板 0x01" : "未知（将按 DIS 处理）");
     const sha = await sha256Hex(customFile.bytes);
     $("#file-info").textContent = file.name + " · " + size + " 字节 · 目标 " + kind + " · SHA-256 " + sha.slice(0, 32) + "…";
     log("已选择自定义固件 " + file.name + "（" + size + " 字节）");
