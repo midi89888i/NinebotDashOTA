@@ -1,9 +1,11 @@
 --- a/NinebotDashX/NinebotVehicleConnection.swift
 +++ b/NinebotDashX/NinebotVehicleConnection.swift
-@@ -32,6 +32,35 @@
+@@ -32,6 +32,39 @@
      @Published private(set) var staleKeyVehicleName: String?
  
      var onLog: ((String) -> Void)?
++    /// 刷写/文件传输回包的可读日志（刷写页挂上来直接显示）。
++    var onFlashFrame: ((String) -> Void)?
 +    private let fileAckLock = NSCondition()
 +    private var fileAcks: [UInt16: Data] = [:]
 +
@@ -26,25 +28,33 @@
 +        let key = UInt16(command) << 8 | UInt16(index)
 +        let deadline = Date().addingTimeInterval(timeout)
 +        fileAckLock.lock()
-+        while fileAcks[key] == nil {
++        let anyKey = UInt16(command) << 8 | 0x00FF
++        while fileAcks[key] == nil, anyKey != key, fileAcks[anyKey] == nil {
 +            if !fileAckLock.wait(until: deadline) { break }
 +        }
-+        let value = fileAcks.removeValue(forKey: key)
++        var value = fileAcks.removeValue(forKey: key)
++        if value == nil, anyKey != key { value = fileAcks.removeValue(forKey: anyKey) }
 +        fileAckLock.unlock()
 +        return value
 +    }
  
      var canBeginPairing: Bool {
          purpose == .pairing && phase == .needsPairing && peripheral?.state == .connected
-@@ -439,6 +468,13 @@
+@@ -439,6 +472,19 @@
              : ""
          logBLE("RX src=0x\(String(format: "%02X", Int(frame.src))) dst=0x\(String(format: "%02X", Int(frame.dst))) cmd=0x\(String(format: "%02X", Int(frame.command))) idx=0x\(String(format: "%02X", Int(frame.index))) len=\(frame.payload.count)\(dataDetail) phase=\(phase.rawValue)")
          guard frame.dst == 0x3e, !disconnecting else { return }
-+        if frame.src == 0x23, [0x01, 0x76, 0x77, 0x78, 0x8b].contains(frame.command) {
++        if frame.src == 0x23, [0x01, 0x07, 0x08, 0x09, 0x0a, 0x76, 0x77, 0x78, 0x8b].contains(frame.command) {
++            let record = Data([frame.index]) + frame.payload
 +            fileAckLock.lock()
-+            fileAcks[UInt16(frame.command) << 8 | UInt16(frame.index)] = Data([frame.index]) + frame.payload
++            fileAcks[UInt16(frame.command) << 8 | UInt16(frame.index)] = record
++            // IAP 回包的 index 字节是状态位，不一定是请求里的 index：再存一份"任意 index"哨兵
++            fileAcks[UInt16(frame.command) << 8 | 0x00FF] = record
 +            fileAckLock.broadcast()
 +            fileAckLock.unlock()
++            let dump = ([frame.index] + [UInt8](frame.payload)).map { String(format: "%02x", $0) }.joined(separator: " ")
++            logBLE("RX flash cmd=0x\(String(format: "%02X", Int(frame.command))) status=0x\(String(format: "%02X", Int(frame.index))) payloadLen=\(frame.payload.count) data=\(dump)")
++            onFlashFrame?("RX cmd=0x\(String(format: "%02X", Int(frame.command))) status=0x\(String(format: "%02X", Int(frame.index))) len=\(frame.payload.count) \(dump)")
 +            return
 +        }
          if frame.src == 0x23, frame.command == 0x71 {
@@ -113,7 +123,7 @@
          }
      }
  
-@@ -83,3 +95,381 @@
+@@ -83,3 +95,387 @@
      }
      func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
  }
@@ -234,7 +244,10 @@
 +        begin.append(Data(Insecure.MD5.hash(data: firmware)))
 +        log("IAP 镜像 \(firmware.count) B md5=\(Self.hex(Data(Insecure.MD5.hash(data: firmware))))")
 +        try send(0x07, 0, begin)
-+        guard let beginReply = reply(0x07, 0, 6) else { throw Failure.timeout("IAP BEGIN", 0) }
++        guard let beginReply = reply(0x07, 0, 8) else {
++            log("IAP BEGIN 无回包：若上面没有任何 RX 行，说明这条命令号没被接受；有 RX 行则说明状态位/分包参数要改")
++            throw Failure.timeout("IAP BEGIN", 0)
++        }
 +        guard beginReply.first == 0 else { throw Failure.rejected("IAP BEGIN", beginReply.first ?? 0xFF) }
 +
 +        let data = beginReply.dropFirst()
@@ -474,6 +487,9 @@
 +        options.resourceID = UInt32(resID, radix: 16) ?? options.resourceID
 +        options.version = UInt16(resVer, radix: 16) ?? options.version
 +        let link = connection
++        link.onFlashFrame = { line in
++            DispatchQueue.main.async { log += line + "\n" }
++        }
 +        let uploader = NinebotFirmwareUploader(
 +            send: { command, index, payload in
 +                var failure: Error?
